@@ -371,4 +371,10 @@ INSERT INTO participation (competition_id, athlete_id, place) VALUES
   (9, 19, NULL),
   (9, 20, 3);
 
+-- Заполнение таблицы athlete_sport на основе текущих данных
+INSERT INTO athlete_sport (athlete_id, sport_id, rank_id)
+SELECT a.id, cl.sport_id, a.rank_id
+FROM athlete a
+JOIN club cl ON cl.id = a.club_id;
+
 COMMIT;

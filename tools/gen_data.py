@@ -3,9 +3,9 @@
 import re
 from datetime import date, timedelta
 from pathlib import Path
-
-SRC = Path(r"D:\Временно")
-OUT = Path(r"C:\Users\Xalic\Documents\sports_db\02_data.sql")
+BASE_DIR = Path(__file__).resolve().parent
+SRC = BASE_DIR / "source"
+OUT = BASE_DIR.parent / "02_data.sql"
 
 SPORTS = [
     (1, "BOX",  "Бокс"),

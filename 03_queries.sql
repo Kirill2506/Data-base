@@ -45,24 +45,18 @@ SELECT f.id,
                           END) >= :min_value)
  ORDER BY f.type_code, f.name;
 
-\echo '=== Запрос 2. Спортсмены указанного вида спорта / не ниже разряда ==='
+\echo '-- Запрос 2'
 SELECT a.id,
-       a.last_name || ' ' || a.first_name ||
-           coalesce(' ' || a.middle_name, '') AS fio,
+       a.last_name || ' ' || a.first_name || coalesce(' ' || a.middle_name, '') AS fio,
        r.name AS rank_name,
-       cl.name AS club
-  FROM athlete a
-  JOIN rank r ON r.id = a.rank_id
-  JOIN club cl ON cl.id = a.club_id
- WHERE (:sport_id = 0 OR EXISTS (
-           SELECT 1
-             FROM athlete_coach ac
-             JOIN coach c  ON c.id = ac.coach_id
-             JOIN club  cc ON cc.id = c.club_id
-            WHERE ac.athlete_id = a.id
-              AND cc.sport_id = :sport_id))
-   AND (:min_rank_level = 0 OR r.level >= :min_rank_level)
- ORDER BY r.level DESC, a.last_name;
+       cl.name AS club_name
+FROM athlete a
+JOIN club cl ON cl.id = a.club_id
+JOIN athlete_sport asp ON asp.athlete_id = a.id
+JOIN rank r ON r.id = asp.rank_id
+WHERE (:sport_id = 0 OR asp.sport_id = :sport_id)
+  AND (:min_rank_level = 0 OR r.level >= :min_rank_level)
+ORDER BY r.level DESC, a.last_name;
 
 \echo '=== Запрос 3. Спортсмены указанного тренера / не ниже разряда ==='
 SELECT a.id,
@@ -107,22 +101,17 @@ SELECT c.id,
  WHERE ac.athlete_id = :athlete_id
  ORDER BY s.name, c.last_name;
 
-\echo '=== Запрос 6. Соревнования за период / указанного организатора ==='
-SELECT c.id,
-       e.event_date,
-       c.start_time,
-       s.name AS sport,
-       f.name AS facility,
-       o.full_name AS organizer,
-       e.title
-  FROM competition c
-  JOIN event e ON e.id = c.event_id
-  JOIN sport s ON s.id = c.sport_id
-  JOIN sport_facility f ON f.id = e.facility_id
-  JOIN organizer o ON o.id = e.organizer_id
- WHERE e.event_date BETWEEN :'date_from' AND :'date_to'
-   AND (:organizer_id = 0 OR e.organizer_id = :organizer_id)
- ORDER BY e.event_date, c.start_time;
+\echo '-- Запрос 6'
+SELECT e.title AS event_title, c.start_time, s.name AS sport_name
+FROM competition c
+JOIN event e ON e.id = c.event_id
+JOIN sport s ON s.id = c.sport_id
+WHERE (
+    (:'date_from' = '' OR :'date_to' = '')
+    OR e.event_date BETWEEN :'date_from'::date AND :'date_to'::date
+)
+AND (:organizer_id = 0 OR e.organizer_id = :organizer_id)
+ORDER BY e.event_date, c.start_time;
 
 \echo '=== Запрос 7. Призёры указанного соревнования ==='
 SELECT p.place,

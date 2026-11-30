@@ -9,7 +9,7 @@ SET client_min_messages = warning;
 BEGIN;
 
 DROP VIEW  IF EXISTS v_facility CASCADE;
-DROP TABLE IF EXISTS participation, competition, event, athlete_coach,
+DROP TABLE IF EXISTS participation, competition, event, athlete_coach, athlete_sport,
                      coach, athlete, facility_sport, manege, pool,
                      boxing_club, sport_facility, organizer, club,
                      facility_type, rank, sport CASCADE;
@@ -118,6 +118,13 @@ CREATE TABLE athlete_coach (
     PRIMARY KEY (athlete_id, coach_id)
 );
 
+CREATE TABLE athlete_sport (
+    athlete_id smallint NOT NULL REFERENCES athlete (id) ON DELETE CASCADE,
+    sport_id   smallint NOT NULL REFERENCES sport (id),
+    rank_id    smallint NOT NULL REFERENCES rank (id),
+    PRIMARY KEY (athlete_id, sport_id)
+);
+
 -- ---------- Мероприятия и соревнования ----------
 
 CREATE TABLE event (
@@ -159,6 +166,24 @@ CREATE INDEX ix_participation_ath ON participation (athlete_id);
 -- ============================================================
 -- Триггеры целостности
 -- ============================================================
+
+-- 0. Защита от смены типа сооружения, если у него уже есть характеристики подтипа
+CREATE OR REPLACE FUNCTION fn_facility_type_change_protect() RETURNS trigger AS $$
+BEGIN
+    IF NEW.type_id IS DISTINCT FROM OLD.type_id THEN
+        IF EXISTS (SELECT 1 FROM pool WHERE facility_id = OLD.id) OR
+           EXISTS (SELECT 1 FROM boxing_club WHERE facility_id = OLD.id) OR
+           EXISTS (SELECT 1 FROM manege WHERE facility_id = OLD.id) THEN
+            RAISE EXCEPTION 'Нельзя изменить тип сооружения %, пока у него есть характеристики подтипа (бассейн/манеж/БК)', OLD.id;
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER trg_facility_type_change_protect
+BEFORE UPDATE OF type_id ON sport_facility
+FOR EACH ROW EXECUTE FUNCTION fn_facility_type_change_protect();
 
 -- 1. Подтип сооружения должен соответствовать типу
 CREATE OR REPLACE FUNCTION fn_subtype_type() RETURNS trigger AS $$
@@ -252,7 +277,7 @@ BEGIN
         RAISE EXCEPTION 'Нельзя убрать вид спорта %: на сооружении % уже есть соревнования',
             OLD.sport_id, OLD.facility_id;
     END IF;
-    RETURN OLD;
+    RETURN CASE TG_OP WHEN 'UPDATE' THEN NEW ELSE OLD END;
 END;
 $$ LANGUAGE plpgsql;
 
@@ -331,5 +356,92 @@ SELECT f.id,
   LEFT JOIN boxing_club b ON b.facility_id = f.id
   LEFT JOIN pool        p ON p.facility_id = f.id
   LEFT JOIN manege      m ON m.facility_id = f.id;
+
+CREATE OR REPLACE FUNCTION fn_event_facility_venue() RETURNS trigger AS $$
+DECLARE
+  r record;
+BEGIN
+  IF NEW.facility_id IS DISTINCT FROM OLD.facility_id THEN
+    -- Перебираем все соревнования внутри переносимого мероприятия
+    FOR r IN SELECT c.id, c.sport_id FROM competition c WHERE c.event_id = NEW.id LOOP
+      -- Если новое сооружение не поддерживает вид спорта этого соревнования — отменяем перенос
+      IF NOT EXISTS (
+        SELECT 1 FROM facility_sport fs
+        WHERE fs.facility_id = NEW.facility_id AND fs.sport_id = r.sport_id
+      ) THEN
+        RAISE EXCEPTION 'Нельзя перенести мероприятие %: соревнование % (вид спорта %) не проводится на сооружении %',
+          NEW.id, r.id, r.sport_id, NEW.facility_id;
+      END IF;
+    END LOOP;
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER trg_event_facility_venue
+BEFORE UPDATE OF facility_id ON event
+FOR EACH ROW EXECUTE FUNCTION fn_event_facility_venue();
+
+-- 6. Перепроверка видов спорта при изменении оборудования сооружения
+CREATE OR REPLACE FUNCTION fn_subtype_equipment_recheck() RETURNS trigger AS $$
+DECLARE
+    r record;
+    v_code text;
+    v_ok   boolean := false;
+    v_facility_id smallint;
+BEGIN
+    -- Определяем ID измененного сооружения
+    v_facility_id := COALESCE(NEW.facility_id, OLD.facility_id);
+
+    -- Перебираем все виды спорта, привязанные к этому сооружению
+    FOR r IN SELECT sport_id FROM facility_sport WHERE facility_id = v_facility_id LOOP
+        
+        SELECT code INTO v_code FROM sport WHERE id = r.sport_id;
+        
+        -- Повторяем логику проверки оборудования
+        IF v_code = 'BOX' THEN
+            SELECT EXISTS (SELECT 1 FROM boxing_club b
+                            WHERE b.facility_id = v_facility_id AND b.ring_size IS NOT NULL) INTO v_ok;
+        ELSIF v_code IN ('JUDO', 'WR') THEN
+            SELECT EXISTS (SELECT 1 FROM boxing_club b
+                            WHERE b.facility_id = v_facility_id AND b.coverage = 'мягкое') INTO v_ok;
+        ELSIF v_code = 'DV' THEN
+            SELECT EXISTS (SELECT 1 FROM pool p
+                            WHERE p.facility_id = v_facility_id AND p.tower_max_m >= 3) INTO v_ok;
+        ELSIF v_code IN ('SW', 'WP') THEN
+            SELECT EXISTS (SELECT 1 FROM pool p
+                            WHERE p.facility_id = v_facility_id) INTO v_ok;
+        ELSIF v_code = 'BB' THEN
+            SELECT EXISTS (SELECT 1 FROM manege m
+                            WHERE m.facility_id = v_facility_id AND m.has_hoop) INTO v_ok;
+        ELSIF v_code = 'VB' THEN
+            SELECT EXISTS (SELECT 1 FROM manege m
+                            WHERE m.facility_id = v_facility_id AND m.has_net) INTO v_ok;
+        ELSIF v_code = 'LA' THEN
+            SELECT EXISTS (SELECT 1 FROM manege m
+                            WHERE m.facility_id = v_facility_id) INTO v_ok;
+        END IF;
+
+        -- Если вид спорта больше не подходит — откатываем изменение
+        IF NOT v_ok THEN
+            RAISE EXCEPTION 'Нельзя изменить оборудование: вид спорта % больше не поддерживается сооружением %', v_code, v_facility_id;
+        END IF;
+    END LOOP;
+
+    RETURN NULL; -- Для AFTER-триггера возвращаемое значение не важно
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER trg_pool_equipment_recheck
+    AFTER UPDATE ON pool
+    FOR EACH ROW EXECUTE FUNCTION fn_subtype_equipment_recheck();
+
+CREATE TRIGGER trg_boxing_club_equipment_recheck
+    AFTER UPDATE ON boxing_club
+    FOR EACH ROW EXECUTE FUNCTION fn_subtype_equipment_recheck();
+
+CREATE TRIGGER trg_manege_equipment_recheck
+    AFTER UPDATE ON manege
+    FOR EACH ROW EXECUTE FUNCTION fn_subtype_equipment_recheck();
 
 COMMIT;
